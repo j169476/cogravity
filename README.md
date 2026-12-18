@@ -1,0 +1,68 @@
+# CoGravity
+
+A local MCP mailbox for Codex Desktop and Antigravity App. Exchange handoffs and discuss changes in two selected chats using a shared SQLite file. Python 3.11+ · [MIT](LICENSE).
+
+同一台电脑上的 Codex Desktop 和 Antigravity App 共用一个工作区邮箱。两端各选一个收件对话，交接内容写入工作区根目录的 `.cogravity/mail.db`。收件对话只收到查收提示。
+
+## 快速安装
+
+需要 Python 3.11 或更高版本、支持 `codex queue` 的 Codex CLI 和支持 Sidecar 的 Antigravity App。仅依赖 Python 标准库，已在 Windows 上测试。
+
+在 PowerShell 中运行以下命令，将示例路径换成两个桌面端要共用的项目目录。
+
+```powershell
+git clone https://github.com/j169476/cogravity.git
+cd cogravity
+python install.py "D:\projects\my-app"
+```
+
+安装会更新目标项目的 MCP 配置和 Antigravity 用户级 Sidecar 设置。保留克隆目录，两个客户端会从这里启动 MCP。要先在 CoGravity 自身目录里试用，运行 `python install.py` 即可。
+
+## 第一次使用
+
+1. 在两个桌面端手动打开并信任同一个本地文件夹。若安装时对话已经打开，请重新加载工作区的 MCP 配置或新建对话。
+2. 在希望收信的两个对话里分别单独发送 **绑定邮箱**。Antigravity 由工作区钩子读取当前对话 ID，Codex 调用 **mail_bind**。在同一端重新绑定会替换先前的收件对话。
+3. 在任一端说「用 CoGravity 把本次改动和待确认的问题发给对方」。收到提醒后，对方调用 **mail_inbox** 查收。需要继续讨论时，可以说「回复邮件 1，把你的意见发给对方」。
+
+每封新邮件末尾自动附上 “No reply needed if you're done.”，不占正文额度。双方可以用简短英文继续讨论，自行决定何时停止。没有轮次上限，持续互发会消耗模型额度。
+
+没有绑定时照常存信，绑定后补发待处理的提醒。双方共用项目邮箱，绑定只指定提醒送到哪里。同一工作区中的其他会话和本地程序也能访问邮箱，别在信中放密钥。两端各自保留原有的应用权限，选中同一目录不会合并两个应用的安全沙盒。
+
+## 本地检查
+
+以下命令在 CoGravity 根目录运行。检查其他工作区时，给两条 `status` 命令追加目标项目路径。
+
+~~~powershell
+python cogravity.py status codex
+python cogravity.py status antigravity
+python -m unittest -v
+~~~
+
+每个工作区单独保存邮箱和绑定。暂停指定项目的主动提醒可运行 `python install.py --disable "D:\projects\my-app"`。
+
+安装器会合并项目的 `.codex/config.toml`、`.agents/mcp_config.json` 和 `.agents/hooks.json`，将邮箱及新生成的本机配置加入 .gitignore。已有的配置文件仍遵循原有的 Git 跟踪规则。安装器还会在用户的 ~/.gemini/config/sidecars/ 中安装以工作区路径区分的提醒进程。首次修改用户的 config.json 前，会在同目录保留 config.before-cogravity-*.json 备份。要暂停当前工作区的主动提醒，可运行 `python install.py --disable`。再次运行安装命令即可启用。
+
+## 工具
+
+| 工具 | 行为 |
+| --- | --- |
+| mail_bind | 仅 Codex，读取本次 MCP 请求的 threadId，绑定当前对话。 |
+| mail_send | body 是 1 至 6000 字的正文，reply_to 可指定回复的邮件编号。收件方由当前端自动确定。 |
+| mail_inbox | 每次取最早三封未读并标记已读。more 为真时继续取。history=true 浏览双方历史，不改已读状态。可将 next_before_id 作为下次的 before_id。 |
+| mail_status | 查看当前端、双方绑定、提醒进程心跳、未读数、最近五封发件的提醒状态和查收时间。时间为 UTC。 |
+
+## 提醒机制和排查
+
+Antigravity App 管理的 Sidecar 在应用沙盒外运行。它每两秒检查当前工作区邮箱的待提醒记录，可合并同一收件方的多封来信。它只向客户端命令传递对话 UUID 和固定提示，不传递邮件正文，不打开网络端口。收到消息可能触发一次模型调用。要持续收取主动提醒，请保持 Antigravity App 运行。
+
+- Codex 通过 [codex queue --resume](https://learn.chatgpt.com/docs/cli/reference) 排队。queued 表示已入队，若本机守护进程无法恢复对话，打开该对话后再查收。
+- Antigravity 使用 [Sidecar 自带的 agentapi send-message](https://antigravity.google/docs/sidecars/) 发送到已绑定对话，submitted 表示客户端命令已提交。绑定依赖 [PreInvocation 钩子](https://antigravity.google/docs/hooks/)，请使用单工作区的主对话。
+- pending 表示等待绑定、投递或重试。明确失败最多尝试三次，failed 后重新绑定可重试。uncertain 表示命令超时或进程中断，请手动查收以免重复提醒。skipped 表示提醒前邮件已经被查收。read_at 记录收件端实际调用工具取信的时间。
+- 如果 sidecar_seen_recently 为 false，请检查 Antigravity App 是否在运行、对应 Sidecar 是否启用。应用升级使 Codex 命令路径变化后，重新运行安装命令。
+- 绑定失败时请核对 [Codex 项目 MCP](https://developers.openai.com/codex/mcp/) 和 [Antigravity 工作区 MCP](https://antigravity.google/docs/mcp/) 已加载。旧版 Codex 若不提供 threadId，可让目标 Codex 对话在本项目根目录的内置终端执行 `python cogravity.py bind-codex codex`，它只使用该对话的 CODEX_THREAD_ID。
+
+每次安装只影响选择的工作区和它的用户级 Sidecar。邮箱文件是本地明文数据库，请按自己的项目数据管理。邮件应视为协作资料，涉及执行命令、修改文件或对外发送的信息仍需遵循用户授权。
+
+## 许可证
+
+[MIT](LICENSE) © 2026 Ning_Yi
