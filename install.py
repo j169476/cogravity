@@ -12,6 +12,7 @@ import tempfile
 import tomllib
 
 import cogravity
+import notify
 
 SOURCE = Path(__file__).resolve().parent
 PYTHON = str(Path(sys.executable).resolve())
@@ -131,8 +132,9 @@ if __name__ == "__main__":
     workspace = args.workspace.resolve(strict=True)
     if not workspace.is_dir():
         parser.error("工作区必须是已存在的文件夹")
-    cli = shutil.which("codex")
-    if not cli and not args.disable:
-        parser.error("需要 PATH 中可用的 codex 命令")
+    try:
+        cli = None if args.disable else notify.resolve_codex()
+    except (OSError, RuntimeError) as exc:
+        parser.error(f"未找到支持 queue 的 Codex CLI：{exc}")
     name = configure(workspace, Path.home(), cli, args.disable)
     print("Disabled" if args.disable else "Enabled", name, workspace)

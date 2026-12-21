@@ -6,7 +6,7 @@ A local MCP mailbox for Codex Desktop and Antigravity App. Exchange handoffs and
 
 ## 快速安装
 
-需要 Python 3.11 或更高版本、支持 `codex queue` 的 Codex CLI 和支持 Sidecar 的 Antigravity App。仅依赖 Python 标准库，已在 Windows 上测试。
+需要 Python 3.11 或更高版本、支持 `codex queue` 的 Codex CLI 和支持 Sidecar 的 Antigravity App。仅依赖 Python 标准库，已在 Windows 上测试。安装器先从 PATH 查找 Codex。在 Windows 上，如果 PATH 中没有可用版本，还会查询当前用户安装的 Codex 桌面应用。
 
 在 PowerShell 中运行以下命令，将示例路径换成两个桌面端要共用的项目目录。
 
@@ -17,6 +17,8 @@ python install.py "D:\projects\my-app"
 ```
 
 安装会更新目标项目的 MCP 配置和 Antigravity 用户级 Sidecar 设置。保留克隆目录，两个客户端会从这里启动 MCP。要先在 CoGravity 自身目录里试用，运行 `python install.py` 即可。
+
+**从旧版升级**时，先更新 CoGravity 仓库，再用原来的 Python 对每个已安装的工作区重新运行一次安装命令。Sidecar 使用独立的 `notify.py` 副本，单独执行 `git pull` 不会更新正在运行的提醒进程。如果 Antigravity 仍在使用旧进程，请在 Automations 中重新启用对应的 Sidecar。原有邮件和绑定会保留。
 
 ## 第一次使用
 
@@ -58,7 +60,8 @@ Antigravity App 管理的 Sidecar 在应用沙盒外运行。它每两秒检查�
 - Codex 通过 [codex queue --resume](https://learn.chatgpt.com/docs/cli/reference) 排队。queued 表示已入队，若本机守护进程无法恢复对话，打开该对话后再查收。
 - Antigravity 使用 [Sidecar 自带的 agentapi send-message](https://antigravity.google/docs/sidecars/) 发送到已绑定对话，submitted 表示客户端命令已提交。绑定依赖 [PreInvocation 钩子](https://antigravity.google/docs/hooks/)，请使用单工作区的主对话。
 - pending 表示等待绑定、投递或重试。明确失败最多尝试三次，failed 后重新绑定可重试。uncertain 表示命令超时或进程中断，请手动查收以免重复提醒。skipped 表示提醒前邮件已经被查收。read_at 记录收件端实际调用工具取信的时间。
-- 如果 sidecar_seen_recently 为 false，请检查 Antigravity App 是否在运行、对应 Sidecar 是否启用。应用升级使 Codex 命令路径变化后，重新运行安装命令。
+- 如果 sidecar_seen_recently 为 false，请检查 Antigravity App 是否在运行、对应 Sidecar 是否启用。
+- Codex 更新后，Sidecar 会按顺序检查配置路径、PATH 和 Windows 当前用户的 `OpenAI.Codex` 安装目录。它用 `codex queue --help` 确认支持 `--thread`、`--message` 和 `--resume`，只在进程内缓存可用路径。文件消失、被替换或投递失败后，下次投递会重新查找。桌面端常规更新后无需重新安装 CoGravity 或重新绑定邮箱。
 - 绑定失败时请核对 [Codex 项目 MCP](https://developers.openai.com/codex/mcp/) 和 [Antigravity 工作区 MCP](https://antigravity.google/docs/mcp/) 已加载。旧版 Codex 若不提供 threadId，可让目标 Codex 对话在本项目根目录的内置终端执行 `python cogravity.py bind-codex codex`，它只使用该对话的 CODEX_THREAD_ID。
 
 每次安装只影响选择的工作区和它的用户级 Sidecar。邮箱文件是本地明文数据库，请按自己的项目数据管理。邮件应视为协作资料，涉及执行命令、修改文件或对外发送的信息仍需遵循用户授权。
