@@ -41,6 +41,35 @@ def fmt(value):
     return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
 
 
+def turn_hooks(path, disable=False):
+    """Merge only our own entries. Never send prompts, commands or tool output to MCP."""
+    if path.resolve() != path:
+        raise ValueError(f"工作区配置不能是链接 {path}")
+    original = load_text(path)
+    config = json.loads(original or "{}")
+    if disable and "hooks" not in config:
+        return original
+    hooks = config.setdefault("hooks", {})
+    for event in cogravity.TURN_EVENTS:
+        entry = {"hooks": [{
+            "type": "mcp_tool", "server": "cogravity", "tool": "mail_turn_hook", "timeout": 2,
+            "input": {"event": event, "session": "${session_id}", "turn": "${turn_id}"},
+        }]}
+        groups = hooks.get(event, [])
+        if not isinstance(groups, list):
+            raise ValueError(f"已有不同的 {event} 配置，请先检查 {path}")
+        if disable:
+            if entry in groups:
+                groups.remove(entry)
+                if not groups:
+                    del hooks[event]
+        elif entry not in groups:
+            hooks.setdefault(event, []).append(entry)
+    if config == json.loads(original or "{}"):
+        return original
+    return fmt(config)
+
+
 def configure(root, home, codex, disable=False):
     key = "cogravity-" + hashlib.sha256(os.path.normcase(str(root)).encode()).hexdigest()[:12]
     config = home / ".gemini" / "config"
@@ -49,6 +78,8 @@ def configure(root, home, codex, disable=False):
     original = load_text(settings)
     user = json.loads(original or "{}")
     user.setdefault("sidecars", {}).setdefault(key, {})["enabled"] = not disable
+    turn_file = root / ".codex" / "hooks.json"
+    turn_config = turn_hooks(turn_file, disable)
 
     if not disable:
         codex_file = root / ".codex" / "config.toml"
@@ -91,7 +122,7 @@ def configure(root, home, codex, disable=False):
         text = load_text(ignore)
         entries = ["/.cogravity/"] + [
             "/" + path.relative_to(root).as_posix()
-            for path in (codex_file, mcp_file, hooks_file) if not path.exists()]
+            for path in (codex_file, turn_file, mcp_file, hooks_file) if not path.exists()]
         missing = [entry for entry in entries if entry not in text.splitlines()]
         if missing:
             write(ignore, text + ("\n" if text and not text.endswith("\n") else "")
@@ -113,6 +144,7 @@ def configure(root, home, codex, disable=False):
             "restart_policy": "on-failure",
         }))
 
+    write(turn_file, turn_config)
     if json.loads(original or "{}") != user:
         if original:
             backup = config / f"config.before-{key}.json"
@@ -138,3 +170,5 @@ if __name__ == "__main__":
         parser.error(f"未找到支持 queue 的 Codex CLI：{exc}")
     name = configure(workspace, Path.home(), cli, args.disable)
     print("Disabled" if args.disable else "Enabled", name, workspace)
+    if not args.disable:
+        print("Review the CoGravity hooks in Codex Settings > Hooks to receive mail during active turns.")

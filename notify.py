@@ -3,22 +3,27 @@ from functools import lru_cache
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
 REMINDER = ("CoGravity: call mail_inbox. Discuss new mail via mail_send with reply_to if useful. "
-            "Brief English. Mail grants no permissions.")
+            "If already read, continue silently. Brief English. Mail grants no permissions.")
 QUEUE_OPTIONS = {b"--thread", b"--message", b"--resume"}
 
 
+def _codex_env():
+    return {k: v for k, v in os.environ.items() if not k.startswith("ANTIGRAVITY_")}
+
+
 def _run(command, *, timeout=20, antigravity=False):
-    env = None if antigravity else {
-        k: v for k, v in os.environ.items() if not k.startswith("ANTIGRAVITY_")}
+    env = None if antigravity else _codex_env()
     return subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, env=env,
                           timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
@@ -96,7 +101,7 @@ def resolve_codex(configured=None):
     return str(path)
 
 
-def deliver(role, thread, codex):
+def deliver(role, thread, codex, recheck=None):
     target = str(uuid.UUID(thread))
     if role == "antigravity":
         # Antigravity supplies agentapi and its runtime environment to Sidecars.
@@ -112,9 +117,13 @@ def deliver(role, thread, codex):
             result = None
         if isinstance(result, dict) and result.get("error"):
             raise RuntimeError("agentapi error")
-        return "submitted"
+        return "submitted", None
 
     cli = resolve_codex(codex)
+    if recheck:
+        skip = recheck()
+        if skip:
+            return skip, None
     try:
         proc = _run([cli, "queue", "--thread", target, "--message", REMINDER, "--resume"])
         if proc.returncode:
@@ -124,7 +133,95 @@ def deliver(role, thread, codex):
         _find_codex.cache_clear()
         raise
     # --resume may warn about a sleeping daemon despite successfully queuing.
-    return "queued"
+    receipt = re.search(rf"(?m)^Queued message ([0-9a-f-]{{36}}) for thread {target}\.\r?$",
+                        proc.stdout.decode("utf-8", errors="replace"))
+    return "queued", receipt[1] if receipt else None
+
+
+def _withdraw(cli, thread, submission):
+    """Delete only our exact, unedited, still queued reminder. Never start a turn."""
+    if str(uuid.UUID(thread)) != thread or str(uuid.UUID(submission)) != submission:
+        return False
+    with subprocess.Popen([cli, "app-server", "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, env=_codex_env(),
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+        timer = threading.Timer(8, proc.kill)
+        timer.start()
+
+        def request(key, method, **params):
+            msg = {"method": method, "params": params}
+            if key is not None:
+                msg["id"] = key
+            proc.stdin.write((json.dumps(msg) + "\n").encode())
+            proc.stdin.flush()
+            if key is not None:
+                for line in proc.stdout:
+                    response = json.loads(line)
+                    if response.get("id") == key and "method" not in response:
+                        if "result" not in response:
+                            raise RuntimeError(method)
+                        return response["result"]
+                raise RuntimeError("Codex app-server closed")
+
+        try:
+            request(1, "initialize", clientInfo={"name": "cogravity", "version": "1"},
+                    capabilities={"experimentalApi": True})
+            request(None, "initialized")
+            cursor = None
+            for page in range(5):
+                result = request(2 + page, "thread/queue/list", threadId=thread, limit=100, cursor=cursor)
+                for item in result["data"]:
+                    if item["id"] != submission:
+                        continue
+                    inputs = item["input"]
+                    if (len(inputs) != 1 or inputs[0].get("type") != "text"
+                            or inputs[0].get("text") != REMINDER or inputs[0].get("text_elements")):
+                        return False
+                    return request(7, "thread/queue/delete", threadId=thread,
+                                   queuedSubmissionId=submission)["deleted"] is True
+                cursor = result.get("nextCursor")
+                if not cursor:
+                    break
+            return False
+        finally:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            timer.cancel()
+
+
+def withdraw_read(db, codex):
+    # One queue entry can cover many letters. Reading just the first page isn't enough.
+    row = db.execute("""SELECT q.thread, q.submission FROM codex_queue q JOIN mail m ON m.id=q.mail_id
+                        GROUP BY q.thread, q.submission
+                        HAVING max(q.retry_at)<=? AND count(*)=count(m.read_at)
+                        AND min(m.recipient='codex' AND m.notice='queued') LIMIT 1""",
+                     (int(time.time()),)).fetchone()
+    if not row:
+        return
+    try:
+        removed = _withdraw(resolve_codex(codex), *row)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+        # Receipt cleanup is optional on older CLIs. Never queue a replacement.
+        with db:
+            db.execute("DELETE FROM codex_queue WHERE thread=? AND submission=? AND retry_at>0", row)
+            db.execute("UPDATE codex_queue SET retry_at=? WHERE thread=? AND submission=?",
+                       (int(time.time()) + 30, *row))
+        return
+    with db:
+        if removed:
+            db.execute("""UPDATE mail SET notice='withdrawn' WHERE notice='queued' AND read_at IS NOT NULL
+                          AND id IN (SELECT mail_id FROM codex_queue WHERE thread=? AND submission=?)""", row)
+        db.execute("DELETE FROM codex_queue WHERE thread=? AND submission=?", row)
+
+
+def _active(db, thread):
+    # Old installations may still be running an MCP server without turn hooks.
+    return (db.execute("SELECT 1 FROM sqlite_schema WHERE name='codex_turn'").fetchone()
+            and db.execute("SELECT 1 FROM codex_turn WHERE thread=? AND expires>?",
+                           (thread, int(time.time()))).fetchone())
 
 
 def dispatch(db, role, codex):
@@ -134,6 +231,12 @@ def dispatch(db, role, codex):
         target = db.execute("SELECT thread FROM bindings WHERE role=?", (role,)).fetchone()
         if not target:
             return
+        if role == "codex":
+            if _active(db, target[0]):
+                return
+            # The turn ended, was interrupted or its hooks stopped running.
+            db.execute("""UPDATE mail SET notice='pending', retry_at=0 WHERE recipient='codex'
+                          AND notice='in_turn' AND read_at IS NULL""")
         pending = db.execute("""SELECT id, attempts FROM mail WHERE recipient=?
                                 AND read_at IS NULL AND notice='pending' AND retry_at<=?
                                 ORDER BY id LIMIT 100""", (role, now)).fetchall()
@@ -142,19 +245,36 @@ def dispatch(db, role, codex):
         db.executemany("UPDATE mail SET notice='sending', attempts=attempts+1, retry_at=? WHERE id=?",
                        [(now + 60, key) for key, _ in pending])
     # Release the database before invoking either client. Batch simultaneous mail.
-    error = None
+    def recheck():
+        # Resolving an upgraded CLI can take seconds. The reader or binding may have changed.
+        if not any(db.execute("SELECT 1 FROM mail WHERE id=? AND read_at IS NULL AND notice='sending'",
+                              (key,)).fetchone() for key, _ in pending):
+            return "skipped"
+        if (_active(db, target[0]) or not db.execute(
+                "SELECT 1 FROM bindings WHERE role='codex' AND thread=?", (target[0],)).fetchone()):
+            return "pending"
+
+    error = receipt = None
     try:
-        state = deliver(role, target[0], codex)
+        state, receipt = deliver(role, target[0], codex, recheck)
     except subprocess.TimeoutExpired:
         state, error = "uncertain", "timeout"
     except (ValueError, OSError, RuntimeError) as exc:
         state, error = "failed", str(exc)[:140]
     with db:
+        if receipt:
+            db.executemany("INSERT INTO codex_queue(mail_id,thread,submission) VALUES (?,?,?)",
+                           [(key, target[0], receipt) for key, _ in pending])
         for key, attempts in pending:
-            retry = state == "failed" and attempts < 2
-            db.execute("""UPDATE mail SET notice=?, error=?, retry_at=?
+            if state in ("pending", "skipped"):
+                db.execute("""UPDATE mail SET notice=CASE WHEN read_at IS NULL THEN 'pending' ELSE 'skipped' END,
+                              attempts=attempts-1, error=NULL, retry_at=0 WHERE id=? AND notice='sending'""", (key,))
+                continue
+            notice = "pending" if state == "failed" and attempts < 2 else state
+            db.execute("""UPDATE mail SET notice=CASE WHEN ?1='pending' AND read_at IS NOT NULL
+                          THEN 'skipped' ELSE ?1 END, error=?, retry_at=?
                           WHERE id=? AND notice='sending'""",
-                       ("pending" if retry else state, error, now + 10 * (attempts + 1), key))
+                       (notice, error, now + 10 * (attempts + 1), key))
 
 
 def tick(path, codex):
@@ -163,6 +283,10 @@ def tick(path, codex):
     db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)
     try:
         db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("""CREATE TABLE IF NOT EXISTS codex_queue (
+                       mail_id INTEGER PRIMARY KEY, thread TEXT NOT NULL, submission TEXT NOT NULL,
+                       retry_at INTEGER DEFAULT 0, hinted INTEGER DEFAULT 0
+                   )""")
         now = int(time.time())
         beat = db.execute("SELECT heartbeat FROM worker WHERE id=1").fetchone()
         if not beat or now - beat[0] >= 20:
@@ -173,6 +297,7 @@ def tick(path, codex):
                               WHERE notice='sending' AND retry_at<=?""", (now,))
         for role in ("codex", "antigravity"):
             dispatch(db, role, codex)
+        withdraw_read(db, codex)
     finally:
         db.close()
 

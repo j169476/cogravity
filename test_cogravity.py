@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -88,8 +89,27 @@ class CodexTest(unittest.TestCase):
             with self.assertRaises(subprocess.TimeoutExpired):
                 notify.deliver("codex", thread, self.cli)
             self.assertEqual(run.call_count, 2)
-            self.assertEqual(notify.deliver("codex", thread, self.cli), "queued")
+            self.assertEqual(notify.deliver("codex", thread, self.cli), ("queued", None))
             self.assertEqual(run.call_args_list[2].args[0], [str(self.cli), "queue", "--help"])
+
+    def test_withdraw_checks_both_id_and_unedited_input(self):
+        thread, receipt, other = str(uuid4()), str(uuid4()), str(uuid4())
+        for key, message, expected in [(other, notify.REMINDER, False), (receipt, "edited", False),
+                                       (receipt, notify.REMINDER, True)]:
+            replies = [
+                {"id": 1, "result": {}},
+                {"method": "thread/queue/changed"},
+                {"id": 2, "result": {"data": [], "nextCursor": "next"}},
+                {"id": 3, "result": {"data": [{"id": key, "input": [{"type": "text", "text": message}]}]}},
+                {"id": 7, "result": {"deleted": True}},
+            ]
+            with patch("notify.subprocess.Popen") as popen:
+                proc = popen.return_value.__enter__.return_value
+                proc.stdout = io.BytesIO(b"".join(json.dumps(r).encode() + b"\n" for r in replies))
+                self.assertEqual(notify._withdraw(str(self.cli), thread, receipt), expected)
+                requests = [json.loads(c.args[0]) for c in proc.stdin.write.call_args_list]
+                deletes = [r["params"] for r in requests if r["method"] == "thread/queue/delete"]
+                self.assertEqual(deletes, [{"threadId": thread, "queuedSubmissionId": receipt}] if expected else [])
 
 
 class MailTest(unittest.TestCase):
@@ -115,6 +135,9 @@ class MailTest(unittest.TestCase):
         (self.root / ".gitignore").write_text("temp/")
         (self.root / ".codex").mkdir()
         (self.root / ".codex/config.toml").write_text('model = "test"\n')
+        hooks = self.root / ".codex/hooks.json"
+        existing = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "other"}]}]}}
+        hooks.write_text(json.dumps(existing))
         name = install.configure(self.root, self.home, "codex")
         install.configure(self.root, self.home, "codex")
         user = json.loads(install.load_text(self.settings))
@@ -127,10 +150,141 @@ class MailTest(unittest.TestCase):
         self.assertTrue((self.config / f"config.before-{name}.json").exists())
         self.assertEqual(install.load_text(self.config / "sidecars" / name / "notify.py"),
                          install.load_text(install.SOURCE / "notify.py"))
+        installed = json.loads(install.load_text(hooks))["hooks"]
+        self.assertEqual(len(installed["Stop"]), 2)
+        for event in mail.TURN_EVENTS:
+            hook = installed[event][-1]["hooks"][0]
+            self.assertEqual(hook["type"], "mcp_tool")
+            self.assertEqual(hook["input"], {"event": event, "session": "${session_id}", "turn": "${turn_id}"})
         subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
         subprocess.run(["git", "check-ignore", "-q", ".cogravity/mail.db"], cwd=self.root, check=True)
         install.configure(self.root, self.home, "codex", disable=True)
         self.assertFalse(json.loads(install.load_text(self.settings))["sidecars"][name]["enabled"])
+        self.assertEqual(json.loads(install.load_text(hooks)), existing)
+
+    def test_active_codex_turn_uses_one_context_hint_without_queue(self):
+        mail.bind(self.db, "codex", self.codex)
+
+        def hook(event):
+            return mail.codex_hook(self.db, event, self.codex, "turn")
+
+        self.assertEqual(hook("UserPromptSubmit"), {})
+        self.assertTrue(mail.status(self.db, "codex")["codex_turn_active"])
+        with patch("notify.deliver") as deliver:
+            for _ in range(2):
+                mail.send(self.db, "antigravity", "private body")
+                notify.tick(self.path, "codex")
+            hint = hook("PostToolUse")
+            self.assertEqual(hint["hookSpecificOutput"]["additionalContext"], mail.TURN_REMINDER)
+            self.assertNotIn("private body", str(hint))
+            self.assertEqual(hook("PostToolUse"), {})
+            self.assertEqual(mail.status(self.db, "codex")["unread"], 2)
+            self.assertEqual(mail.status(self.db, "antigravity")["sent"][0]["notice"], "in_turn")
+            mail.inbox(self.db, "codex")
+            mail.send(self.db, "antigravity", "read before hook")
+            mail.inbox(self.db, "codex")
+            self.assertEqual(hook("PostToolUse"), {})
+            hook("Stop")
+            notify.tick(self.path, "codex")
+            deliver.assert_not_called()
+
+    def test_hook_scope_interrupt_and_timeout(self):
+        mail.bind(self.db, "codex", self.codex)
+        mail.send(self.db, "antigravity", "test")
+        self.assertFalse(mail.codex_hook(self.db, "PostToolUse", self.ag, "wrong"))
+        self.assertFalse(mail.codex_hook(self.db, "PostToolUse", self.codex, "wrong", self.ag))
+        self.assertTrue(mail.codex_hook(self.db, "UserPromptSubmit", self.codex, "current"))
+        mail.codex_hook(self.db, "Stop", self.codex, "previous")
+        self.assertTrue(mail.status(self.db, "codex")["codex_turn_active"])
+        mail.codex_hook(self.db, "Interrupt", self.codex, "current")
+        with patch("notify.deliver", return_value=("queued", None)) as deliver:
+            notify.tick(self.path, "codex")
+            self.assertEqual(deliver.call_count, 1)
+            mail.codex_hook(self.db, "UserPromptSubmit", self.codex, "abandoned")
+            mail.send(self.db, "antigravity", "after crash")
+            with self.db:
+                self.db.execute("UPDATE codex_turn SET expires=0")
+            notify.tick(self.path, "codex")
+            self.assertEqual(deliver.call_count, 2)
+
+    def test_read_during_cli_resolution_skips_submission(self):
+        mail.bind(self.db, "codex", self.codex)
+        mail.send(self.db, "antigravity", "test")
+
+        def resolve(_):
+            mail.inbox(self.db, "codex")
+            return "codex"
+
+        with patch("notify.resolve_codex", side_effect=resolve), patch("notify._run") as run:
+            notify.tick(self.path, "codex")
+            run.assert_not_called()
+        self.assertEqual(mail.status(self.db, "antigravity")["sent"][0]["notice"], "skipped")
+
+    def test_turn_start_during_cli_resolution_yields_to_hook(self):
+        mail.bind(self.db, "codex", self.codex)
+        mail.send(self.db, "antigravity", "test")
+
+        def resolve(_):
+            self.assertFalse(mail.codex_hook(self.db, "UserPromptSubmit", self.codex, "turn"))
+            return "codex"
+
+        with patch("notify.resolve_codex", side_effect=resolve), patch("notify._run") as run:
+            notify.tick(self.path, "codex")
+            run.assert_not_called()
+        self.assertTrue(mail.codex_hook(self.db, "PostToolUse", self.codex, "turn"))
+        self.assertEqual(tuple(self.db.execute("SELECT notice, attempts FROM mail").fetchone()), ("in_turn", 1))
+
+    def test_new_worker_with_previous_mailbox_and_no_cli_receipt(self):
+        mail.bind(self.db, "codex", self.codex)
+        self.db.execute("DROP TABLE codex_turn")
+        mail.send(self.db, "antigravity", "test")
+        wrong = f"Queued message {uuid4()} for thread {self.ag}.".encode()
+        with patch("notify.resolve_codex", return_value="cli"), \
+                patch("notify._run", return_value=subprocess.CompletedProcess([], 0, wrong)), \
+                patch("notify._withdraw") as withdraw:
+            notify.tick(self.path, "codex")
+            mail.inbox(self.db, "codex")
+            notify.tick(self.path, "codex")
+            withdraw.assert_not_called()
+        self.assertEqual(self.db.execute("SELECT notice FROM mail").fetchone()[0], "queued")
+
+    def test_queued_reminder_removed_only_after_entire_batch_is_read(self):
+        mail.bind(self.db, "codex", self.codex)
+        for _ in range(mail.PAGE + 1):
+            mail.send(self.db, "antigravity", "test")
+        receipt = str(uuid4())
+        stdout = f"Queued message {receipt} for thread {self.codex}.\r\n".encode()
+        with patch("notify.resolve_codex", return_value="cli"), \
+                patch("notify._run", return_value=subprocess.CompletedProcess([], 0, stdout)) as run, \
+                patch("notify._withdraw", return_value=True) as withdraw:
+            notify.tick(self.path, "codex")
+            self.assertTrue(mail.codex_hook(self.db, "PostToolUse", self.codex, "turn"))
+            self.assertFalse(mail.codex_hook(self.db, "PostToolUse", self.codex, "turn"))
+            self.assertTrue(mail.inbox(self.db, "codex")["more"])
+            notify.tick(self.path, "codex")
+            withdraw.assert_not_called()
+            mail.inbox(self.db, "codex")
+            notify.tick(self.path, "codex")
+            notify.tick(self.path, "codex")
+            withdraw.assert_called_once_with("cli", self.codex, receipt)
+            run.assert_called_once()
+        states = {r["notice"] for r in mail.status(self.db, "antigravity")["sent"]}
+        self.assertEqual(states, {"withdrawn"})
+
+    def test_unconfirmed_or_unavailable_withdrawal_never_resubmits(self):
+        mail.bind(self.db, "codex", self.codex)
+        with patch("notify.resolve_codex", return_value="cli"), \
+                patch("notify.deliver", side_effect=[("queued", None), ("queued", str(uuid4()))]) as send, \
+                patch("notify._withdraw", side_effect=RuntimeError("unsupported")) as withdraw:
+            for _ in range(2):
+                mail.send(self.db, "antigravity", "test")
+                notify.tick(self.path, "codex")
+                mail.inbox(self.db, "codex")
+                notify.tick(self.path, "codex")
+            notify.tick(self.path, "codex")
+            self.assertEqual(send.call_count, 2)
+            withdraw.assert_called_once()
+            self.assertTrue(all(row["notice"] == "queued" for row in mail.status(self.db, "antigravity")["sent"]))
 
     def test_target_is_explicit(self):
         for change in [{"lastUserInput": "请解释绑定邮箱"}, {"rootConversationId": str(uuid4())},
@@ -313,6 +467,9 @@ class MailTest(unittest.TestCase):
         msg = codex("mail_send", body="已修复\n请复核📝")
         self.assertEqual(ag("mail_inbox")["messages"][0]["body"], "已修复\n请复核📝\n\n" + mail.FOOTER)
         ag("mail_send", body="已复核", reply_to=msg["id"])
+        args = {"event": "PostToolUse", "session": self.codex, "turn": "turn"}
+        self.assertEqual(codex("mail_turn_hook", thread=self.codex, **args)["hookSpecificOutput"],
+                         {"hookEventName": "PostToolUse", "additionalContext": mail.TURN_REMINDER})
         self.assertEqual(codex("mail_inbox")["messages"][0]["reply_to"], msg["id"])
         self.assertTrue(ag("mail_status")["sent"][0]["read_at"])
 

@@ -1,5 +1,6 @@
 /.cogravity/
 __pycache__/
 /.codex/config.toml
+/.codex/hooks.json
 /.agents/mcp_config.json
 /.agents/hooks.json
