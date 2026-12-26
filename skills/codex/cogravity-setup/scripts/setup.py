@@ -1,15 +1,16 @@
-"""Configure only the current project's Codex mailbox."""
+"""Set up the Codex mailbox, or both clients after an explicit opt-in."""
 import argparse
-import json
 from pathlib import Path
 import sys
-import tomllib
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path)
     parser.add_argument("project", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--only", action="store_true", help="Configure Codex only")
+    mode.add_argument("--remember", action="store_true", help="Remember automatic mail setup for both clients")
     args = parser.parse_args()
     source = args.checkout.resolve(strict=True)
     root = args.project.resolve(strict=True)
@@ -18,7 +19,7 @@ def main():
 
     sys.path.insert(0, str(source))
     import cogravity
-    from install import PYTHON, load_text, write
+    from install import codex_config, load_text, setup_pair, write
 
     config = root / ".codex" / "config.toml"
     ignore = root / ".gitignore"
@@ -26,16 +27,12 @@ def main():
         if path.resolve() != path:
             parser.error(f"Refusing linked file: {path}")
 
-    server = {"command": PYTHON, "args": ["-I", str(source / "cogravity.py"), "serve", "codex", str(root)]}
-    text = load_text(config)
-    current = tomllib.loads(text).get("mcp_servers", {}).get("cogravity")
-    if current is None:
-        text += ("\n" if text else "") + "[mcp_servers.cogravity]\n"
-        for key, value in server.items():
-            text += f"{key} = {json.dumps(value, ensure_ascii=False)}\n"
-        tomllib.loads(text)
-    elif current != server:
-        parser.error(f"Conflicting cogravity entry in {config}")
+    try:
+        if not args.only and setup_pair(root, Path.home(), remember=args.remember):
+            return
+        text = codex_config(root)
+    except (ValueError, OSError, RuntimeError) as exc:
+        parser.error(str(exc))
 
     rules = load_text(ignore)
     entries = ["/.cogravity/"]

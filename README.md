@@ -18,6 +18,25 @@ python install.py "D:\projects\my-app"
 
 安装会更新目标项目的 MCP 配置和 Antigravity 用户级 Sidecar 设置。保留克隆目录，两个客户端会从这里启动 MCP。要先在 CoGravity 自身目录里试用，运行 `python install.py` 即可。
 
+### 一次授权，后续项目从任一端安装
+
+如果希望两个桌面端可以自动查信和发信，在这台电脑上首次安装或升级时运行一次以下命令。
+
+```powershell
+python -I -B install.py --remember "D:\projects\my-app"
+```
+
+这会为当前项目和以后通过同一份 CoGravity 安装的项目保存三项工具授权。**`mail_status` 查看状态，`mail_inbox` 读取并标记已读，`mail_send` 向对端发信**。来信可能触发模型调用并产生用量。自动授权不包含改绑、命令执行、文件操作或其他服务。普通安装默认不新增这些授权。
+
+新项目只要运行一次 `python install.py "D:\projects\another-app"`，或从任一端运行新版 `cogravity-setup` 技能，就能配齐双方 MCP、钩子和 Sidecar。旧项目也可逐个执行同一命令升级。安装器不会遍历其他目录。单端技能若明确加上 `--only`，仍然只配置当前端。已暂停提醒的项目需要明确运行完整安装器才能恢复。
+
+- Codex 仅将本项目的 `cogravity` 设为 [启动时必须连接的 MCP](https://developers.openai.com/codex/mcp/)，用每个工具的 `approval_mode` 记住三项授权。其他服务继续使用原启动方式。如果删除 Python 或移动 CoGravity 安装目录，项目可能无法启动 Codex 会话。请先恢复路径，或移除项目 `.codex/config.toml` 中标记 `# CoGravity automatic` 的行。
+- Antigravity 使用 [`tools.<tool>.eager`](https://antigravity.google/docs/mcp/) 预先注册这三个工具，省去首次读取工具定义的步骤。工具定义会占用少量上下文。在用户设置中按实际服务名和工具名分别添加 [MCP 允许规则](https://antigravity.google/docs/permissions/)，不添加通配符。规则按名称匹配，请勿在其他项目中复用同名服务。已有的禁用、询问和拒绝规则仍生效。
+- 本机选择保存在 `~/.cogravity/automation.json`，仅对同一安装目录和这三项工具生效。普通重装不会恢复手工删除的授权。换电脑时重新运行一次带 `--remember` 的命令，使用新机器的本地路径，不要复制旧的权限文件或对话 ID。
+- `python install.py --forget "D:\projects\my-app"` 停止新项目自动配置，并撤销安装器为指定项目增加的授权和 Codex 必需连接设置。原有授权、其他项目、邮件和绑定会保留。要撤销其他项目，请分别运行该命令。仅暂停提醒用 `--disable`。
+
+首次打开项目信任工作区、审查新钩子、选择两端的收件对话仍由用户完成。选定后，重启应用无需重新绑定。已经打开的旧对话需重新加载 MCP 配置。自动配置不会启动已退出的桌面应用。
+
 **从旧版升级**时，先更新 CoGravity 仓库，再用原来的 Python 对每个已安装的工作区重新运行一次安装命令。重新加载 Codex 工作区的 MCP 和钩子，并按下文审查新钩子。Sidecar 使用独立的 `notify.py` 副本，单独执行 `git pull` 不会更新正在运行的提醒进程。如果 Antigravity 仍在使用旧进程，请在 Automations 中重新启用对应的 Sidecar。原有邮件和绑定会保留。
 
 ## 在一个 Antigravity App 中同时使用多个项目
@@ -27,8 +46,8 @@ python install.py "D:\projects\my-app"
 旧版项目如果都使用 `cogravity`，请在更新后的 CoGravity 仓库中用原来的 Python 分别迁移。以下命令只配置 Antigravity 侧的工作区 MCP 和绑定钩子，保留 Codex、Sidecar、已有邮件和绑定。
 
 ```powershell
-python -I -B skills/antigravity/cogravity-setup/scripts/setup.py . "D:\projects\app-a"
-python -I -B skills/antigravity/cogravity-setup/scripts/setup.py . "D:\projects\app-b"
+python -I -B skills/antigravity/cogravity-setup/scripts/setup.py . "D:\projects\app-a" --only
+python -I -B skills/antigravity/cogravity-setup/scripts/setup.py . "D:\projects\app-b" --only
 ```
 
 安装器只迁移与当前项目启动命令和参数匹配的旧条目。已手动改名的同一服务会沿用原名。遇到冲突时，请先检查 `.agents/mcp_config.json` 和 `.agents/hooks.json` 中的脚本及工作区路径。独立复制过 Antigravity 安装技能的用户也应更新该技能的 `scripts/setup.py`。

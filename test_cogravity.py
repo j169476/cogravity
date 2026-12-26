@@ -427,10 +427,133 @@ class MailTest(unittest.TestCase):
                 self.assertTrue(delivered.endswith(mail.FOOTER))
                 self.assertEqual(delivered.count(mail.FOOTER), 1)
 
+    def setup_skill(self, role, root, *args, check=True):
+        script = install.SOURCE / "skills" / role / "cogravity-setup/scripts/setup.py"
+        env = dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home))
+        return subprocess.run([sys.executable, "-I", "-B", str(script), str(install.SOURCE), str(root), *args],
+                              cwd=self.home, env=env, capture_output=True, check=check)
+
     def setup_antigravity(self, root, *, check=True):
-        script = install.SOURCE / "skills/antigravity/cogravity-setup/scripts/setup.py"
-        return subprocess.run([sys.executable, "-I", "-B", str(script), str(install.SOURCE), str(root)],
-                              cwd=self.home, capture_output=True, check=check)
+        return self.setup_skill("antigravity", root, check=check)
+
+    def test_remember_once_across_projects_and_restarts(self):
+        key = install.configure(self.root, self.home, "codex")
+        self.assertNotIn("userSettings", json.loads(install.load_text(self.settings)))
+        self.assertFalse(install.preferences(self.home)[0].exists())
+        mail.bind(self.db, "codex", self.codex)
+        mail.bind(self.db, "antigravity", self.ag)
+        mail.send(self.db, "codex", "unread")
+        install.configure(self.root, self.home, "codex", remember=True)
+        other = self.home / "other"
+        other.mkdir()
+        with patch("notify.resolve_codex", return_value="codex"):
+            self.assertTrue(install.setup_pair(other, self.home))
+        projects = (self.root, other)
+        before = self.settings.read_bytes()
+        for project in projects:
+            install.configure(project, self.home, "codex")
+            config = tomllib.loads(install.load_text(project / ".codex/config.toml"))
+            self.assertNotIn("features", config)
+            cx = config["mcp_servers"]["cogravity"]
+            self.assertIs(cx["required"], True)
+            self.assertEqual(cx["tools"], {t: {"approval_mode": "approve"} for t in install.MAIL_TOOLS})
+            ag = json.loads(install.load_text(project / ".agents/mcp_config.json"))
+            entry = ag["mcpServers"][mail.workspace_id(project)]
+            self.assertEqual(entry["tools"], {t: {"eager": True} for t in install.MAIL_TOOLS})
+            self.assertTrue((project / ".codex/hooks.json").exists())
+            self.assertTrue((self.config / "sidecars" / mail.workspace_id(project) / "notify.py").exists())
+        self.assertEqual(before, self.settings.read_bytes())
+        self.assertEqual(json.loads(before)["userSettings"]["globalPermissionGrants"]["allow"],
+                         [f"mcp({mail.workspace_id(p)}/{t})" for p in projects for t in install.MAIL_TOOLS])
+        status = mail.status(self.db, "antigravity")
+        self.assertEqual(status["bindings"], {"codex": self.codex, "antigravity": self.ag})
+        self.assertEqual(status["unread"], 1)
+        self.assertFalse(install.remembered(install.preferences(self.home / "new-user")[1]))
+        install.configure(self.root, self.home, "codex", disable=True)
+        with self.assertRaises(ValueError):
+            install.setup_pair(self.root, self.home)
+        self.assertFalse(json.loads(install.load_text(self.settings))["sidecars"][key]["enabled"])
+
+    def test_existing_permissions_and_revoke(self):
+        key = install.configure(self.root, self.home, "codex")
+        cx = self.root / ".codex/config.toml"
+        old = install.load_text(cx) + ('# personal settings\nrequired = false\n'
+                                       'tools.mail_send.approval_mode = "prompt"\n'
+                                       '[other]\nvalue = 1\n')
+        install.write(cx, old)
+        config = self.root / ".agents/mcp_config.json"
+        ag = json.loads(install.load_text(config))
+        entry = ag["mcpServers"].pop(key)
+        alias = "cogravity-local"
+        entry.update({"tools": {"mail_inbox": {"background": "off"}}, "disabledTools": ["mail_send"]})
+        ag["mcpServers"][alias] = entry
+        install.write(config, install.fmt(ag))
+        user = json.loads(install.load_text(self.settings))
+        prior = {"allow": ["mcp(other/read)", f"mcp({alias}/mail_status)"], "deny": ["mcp(other/write)"]}
+        user["userSettings"] = {"globalPermissionGrants": prior}
+        install.write(self.settings, install.fmt(user))
+        install.configure(self.root, self.home, "codex", remember=True)
+        server = tomllib.loads(install.load_text(cx))["mcp_servers"]["cogravity"]
+        self.assertFalse(server["required"])
+        self.assertEqual(server["tools"]["mail_send"]["approval_mode"], "prompt")
+        tools = json.loads(install.load_text(config))["mcpServers"][alias]["tools"]
+        self.assertNotIn("mail_send", tools)
+        self.assertEqual(tools["mail_inbox"], {"background": "off", "eager": True})
+        permissions = json.loads(install.load_text(self.settings))["userSettings"]["globalPermissionGrants"]
+        self.assertEqual(permissions["allow"], prior["allow"] + [f"mcp({alias}/mail_inbox)"])
+        install.forget(self.root, self.home)
+        self.assertFalse(install.remembered(install.preferences(self.home)[1]))
+        self.assertEqual(install.load_text(cx), old)
+        self.assertEqual(json.loads(install.load_text(self.settings)), user)
+
+    def test_no_wildcards_or_bypassing_explicit_policies(self):
+        name = "cogravity-example"
+        for invalid in ("*", "cogravity-*", "cogravity-foo/*", "cogravity-foo)/bar", "other"):
+            with self.assertRaises(ValueError):
+                install.grant_antigravity({}, self.home, invalid, {})
+        rules = {"deny": [f"mcp({name}/mail_send)"], "ask": [f"mcp({name}/mail_inbox)"]}
+        user = {"userSettings": {"globalPermissionGrants": rules}}
+        self.assertEqual(install.grant_antigravity(user, self.home, name, {}), ["mail_status"])
+        self.assertEqual(rules["allow"], [f"mcp({name}/mail_status)"])
+        self.assertFalse(install.grant_antigravity(user, self.home, name, {"disabled": True}))
+        install.write(self.config / "mcp_config.json", install.fmt({"mcpServers": {name: {"command": "other"}}}))
+        with self.assertRaises(ValueError):
+            install.grant_antigravity({}, self.home, name, {})
+
+    def test_reinstall_respects_manual_revocation_and_single_client(self):
+        install.configure(self.root, self.home, "codex", remember=True)
+        data = json.loads(install.load_text(self.settings))
+        data["userSettings"]["globalPermissionGrants"]["allow"].clear()
+        install.write(self.settings, install.fmt(data))
+        cx = self.root / ".codex/config.toml"
+        filtered = "".join(line for line in install.load_text(cx).splitlines(True) if "mail_send" not in line)
+        install.write(cx, filtered)
+        install.configure(self.root, self.home, "codex")
+        self.assertEqual(json.loads(install.load_text(self.settings)), data)
+        self.assertEqual(install.load_text(cx), filtered)
+        for role, owned, untouched in (("codex", ".codex", ".agents"), ("antigravity", ".agents", ".codex")):
+            root = self.home / role
+            root.mkdir()
+            self.setup_skill(role, root, "--only")
+            self.assertTrue((root / owned).exists())
+            self.assertFalse((root / untouched).exists())
+        self.assertEqual(json.loads(install.load_text(self.settings)), data)
+
+    def test_isolated_cli_forget_keeps_other_projects(self):
+        key = install.configure(self.root, self.home, "codex", remember=True)
+        second = self.home / "second"
+        second.mkdir()
+        other = install.configure(second, self.home, "codex")
+        env = dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home))
+        subprocess.run([sys.executable, "-I", "-B", str(install.SOURCE / "install.py"), "--forget", str(self.root)],
+                       env=env, cwd=self.home, check=True, capture_output=True)
+        allow = json.loads(install.load_text(self.settings))["userSettings"]["globalPermissionGrants"]["allow"]
+        self.assertEqual(allow, [f"mcp({other}/{tool})" for tool in install.MAIL_TOOLS])
+        for root, active in ((self.root, False), (second, True)):
+            server = tomllib.loads(install.load_text(root / ".codex/config.toml"))["mcp_servers"]["cogravity"]
+            self.assertEqual("required" in server, active)
+            self.assertEqual("tools" in server, active)
+        self.assertNotIn(key, install.preferences(self.home)[1]["projects"])
 
     def test_parallel_workspaces_with_same_folder_name(self):
         other = self.home / "second" / self.root.name

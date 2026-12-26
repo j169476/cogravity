@@ -1,4 +1,4 @@
-"""Configure only the current project's Antigravity mailbox and binding hook."""
+"""Set up the Antigravity mailbox, or both clients after an explicit opt-in."""
 import argparse
 from pathlib import Path
 import sys
@@ -8,6 +8,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path)
     parser.add_argument("project", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--only", action="store_true", help="Configure Antigravity only")
+    mode.add_argument("--remember", action="store_true", help="Remember automatic mail setup for both clients")
     args = parser.parse_args()
     source = args.checkout.resolve(strict=True)
     root = args.project.resolve(strict=True)
@@ -16,14 +19,16 @@ def main():
 
     sys.path.insert(0, str(source))
     import cogravity
-    from install import antigravity_config, load_text, write
+    from install import antigravity_config, load_text, setup_pair, write
 
     ignore = root / ".gitignore"
     if ignore.resolve() != ignore:
         parser.error(f"Refusing linked file: {ignore}")
     try:
+        if not args.only and setup_pair(root, Path.home(), remember=args.remember):
+            return
         name, changes = antigravity_config(root)
-    except ValueError as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         parser.error(str(exc))
 
     rules = load_text(ignore)

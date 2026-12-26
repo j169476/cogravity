@@ -11,7 +11,9 @@ Run with a stable Python 3.11+ using absolute paths.
 python -I -B "<skill>/scripts/setup.py" "<checkout>" "<project>"
 ```
 
-Keep the MCP and binding hook project-local. Leave Codex and Sidecar unchanged. Stop on conflicts. Skip the dual-client installer.
+By default this sets up Antigravity only. If the user has already enabled automatic setup for this local checkout, the same command configures both clients, hooks and Sidecar with the saved permissions. Run it once from either client. Append `--only` for an Antigravity-only request. Stop on conflicts.
+
+Only append `--remember` with explicit consent to save automatic setup for this and future projects. It allows both clients to check status, read and mark mail, and send mail using CoGravity. It does not approve binding, desktop trust prompts or unrelated actions. On a new computer, obtain that consent once before enabling automatic setup.
 
 Use the server name printed by setup. Check that its `mail_status` reports role `antigravity` and `workspace` matches the active project before reading or sending. If the server is missing or belongs to another project, reload the project MCP configuration. For a local check, run `python -I "<checkout>/cogravity.py" status antigravity "<project>"`.
 
