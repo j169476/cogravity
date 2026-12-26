@@ -20,6 +20,21 @@ python install.py "D:\projects\my-app"
 
 **从旧版升级**时，先更新 CoGravity 仓库，再用原来的 Python 对每个已安装的工作区重新运行一次安装命令。重新加载 Codex 工作区的 MCP 和钩子，并按下文审查新钩子。Sidecar 使用独立的 `notify.py` 副本，单独执行 `git pull` 不会更新正在运行的提醒进程。如果 Antigravity 仍在使用旧进程，请在 Automations 中重新启用对应的 Sidecar。原有邮件和绑定会保留。
 
+## 在一个 Antigravity App 中同时使用多个项目
+
+每个项目使用独立的 Antigravity MCP 名称和绑定钩子名。默认名称为 `cogravity-<12 位十六进制标识>`，由规范化的工作区完整路径生成，与该项目原有的 Sidecar ID 一致。两个项目即使文件夹同名，也会得到不同的名称。Codex 端继续使用 `cogravity`，已有的 Codex 钩子仍指向原服务。
+
+旧版项目如果都使用 `cogravity`，请在更新后的 CoGravity 仓库中用原来的 Python 分别迁移。以下命令只配置 Antigravity 侧的工作区 MCP 和绑定钩子，保留 Codex、Sidecar、已有邮件和绑定。
+
+```powershell
+python -I -B skills/antigravity/cogravity-setup/scripts/setup.py . "D:\projects\app-a"
+python -I -B skills/antigravity/cogravity-setup/scripts/setup.py . "D:\projects\app-b"
+```
+
+安装器只迁移与当前项目启动命令和参数匹配的旧条目。已手动改名的同一服务会沿用原名。遇到冲突时，请先检查 `.agents/mcp_config.json` 和 `.agents/hooks.json` 中的脚本及工作区路径。独立复制过 Antigravity 安装技能的用户也应更新该技能的 `scripts/setup.py`。
+
+重新加载两个项目的 [Antigravity MCP 配置](https://antigravity.google/docs/mcp/)，在各自对话里调用 `mail_status`。确认 `role` 为 `antigravity`，`workspace` 与当前目录一致，两个项目的 `workspace_id` 不同。如果路径不符，请先停止收发并检查所选服务。手工指定的服务别名可以与 `workspace_id` 不同。
+
 ## 第一次使用
 
 1. 在两个桌面端手动打开并信任同一个本地文件夹。若安装时对话已经打开，请重新加载工作区的 MCP 配置或新建对话。
@@ -59,7 +74,7 @@ python -m unittest -v
 | mail_bind | 仅 Codex，读取本次 MCP 请求的 threadId，绑定当前对话。 |
 | mail_send | body 是 1 至 6000 字的正文，reply_to 可指定回复的邮件编号。收件方由当前端自动确定。 |
 | mail_inbox | 每次取最早三封未读并标记已读。more 为真时继续取。history=true 浏览双方历史，不改已读状态。可将 next_before_id 作为下次的 before_id。 |
-| mail_status | 查看当前端、双方绑定、提醒进程心跳、未读数、最近五封发件的提醒状态和查收时间。时间为 UTC。 |
+| mail_status | 查看当前端、实际邮箱目录 `workspace`、工作区标识 `workspace_id`、绑定、提醒进程心跳、未读数、最近五封发件的提醒状态和查收时间。时间为 UTC。 |
 | mail_turn_hook | 仅供 Codex 的项目钩子自动调用。 |
 
 ## 提醒机制和排查

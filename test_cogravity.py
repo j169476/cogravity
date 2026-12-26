@@ -1,8 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -424,7 +427,116 @@ class MailTest(unittest.TestCase):
                 self.assertTrue(delivered.endswith(mail.FOOTER))
                 self.assertEqual(delivered.count(mail.FOOTER), 1)
 
-    def start_server(self, config):
+    def setup_antigravity(self, root, *, check=True):
+        script = install.SOURCE / "skills/antigravity/cogravity-setup/scripts/setup.py"
+        return subprocess.run([sys.executable, "-I", "-B", str(script), str(install.SOURCE), str(root)],
+                              cwd=self.home, capture_output=True, check=check)
+
+    def test_parallel_workspaces_with_same_folder_name(self):
+        other = self.home / "second" / self.root.name
+        other.mkdir(parents=True)
+        first_key = install.configure(self.root, self.home, "codex")
+        expected = hashlib.sha256(os.path.normcase(str(self.root)).encode()).hexdigest()[:12]
+        self.assertEqual(first_key, "cogravity-" + expected)
+        self.assertEqual(first_key, mail.workspace_id(self.root / ".." / self.root.name))
+        second_key = mail.workspace_id(other)
+        self.assertNotEqual(first_key, second_key)
+        self.assertIn(second_key.encode(), self.setup_antigravity(other).stdout)
+        self.assertFalse((other / ".codex").exists())
+        self.assertFalse((self.config / "sidecars" / second_key).exists())
+
+        # Model a client that manages all open workspaces by server name.
+        servers = {}
+        for root, key in ((self.root, first_key), (other, second_key)):
+            config = json.loads(install.load_text(root / ".agents/mcp_config.json"))
+            self.assertEqual(list(config["mcpServers"]), [key])
+            self.assertEqual(list(json.loads(install.load_text(root / ".agents/hooks.json"))), [key])
+            servers.update(config["mcpServers"])
+        self.assertEqual(len(servers), 2)
+        first, second = (self.start_server(servers[key], key) for key in (first_key, second_key))
+        for call, root, key in ((first, self.root, first_key), (second, other, second_key)):
+            status = call("mail_status")
+            self.assertEqual((status["role"], status["workspace"], status["workspace_id"]),
+                             ("antigravity", str(root), key))
+        self.assertEqual(first("mail_send", body="first")["id"], 1)
+        self.assertEqual(second("mail_send", body="second")["id"], 1)
+        other_db = mail.connect(other)
+        self.addCleanup(other_db.close)
+        for db, body in ((other_db, "second"), (self.db, "first")):
+            self.assertEqual(mail.inbox(db, "codex")["messages"][0]["body"], body + "\n\n" + mail.FOOTER)
+            mail.send(db, "codex", "reply " + body, reply_to=1)
+        first("mail_inbox")
+        self.assertEqual(first("mail_status")["unread"], 0)
+        self.assertEqual(second("mail_status")["unread"], 1)
+        self.assertEqual(second("mail_inbox")["messages"][0]["body"], "reply second\n\n" + mail.FOOTER)
+
+    def test_legacy_migration_and_custom_alias(self):
+        key = install.configure(self.root, self.home, "codex")
+        config = self.root / ".agents/mcp_config.json"
+        hooks = self.root / ".agents/hooks.json"
+        server = json.loads(install.load_text(config))["mcpServers"][key]
+        server.update({"disabled": True, "disabledTools": ["mail_send"]})
+        hook = json.loads(install.load_text(hooks))[key]
+        other = {"command": "unrelated"}
+        install.write(config, install.fmt({"mcpServers": {"cogravity": server, "other": other}, "x": 1}))
+        install.write(hooks, install.fmt({"cogravity": hook, "other": {}}))
+        mail.bind(self.db, "antigravity", self.ag)
+        mail.send(self.db, "codex", "untouched")
+        protected = [self.settings, self.root / ".codex/config.toml", self.root / ".codex/hooks.json",
+                     self.config / "sidecars" / key / "sidecar.json"]
+        before = [p.read_bytes() for p in protected]
+        self.setup_antigravity(self.root)
+        self.assertEqual(json.loads(install.load_text(config)), {"mcpServers": {key: server, "other": other}, "x": 1})
+        self.assertEqual(json.loads(install.load_text(hooks)), {key: hook, "other": {}})
+        self.assertEqual([p.read_bytes() for p in protected], before)
+        self.assertEqual(mail.status(self.db, "antigravity")["bindings"]["antigravity"], self.ag)
+        self.assertEqual(mail.status(self.db, "antigravity")["unread"], 1)
+        self.assertEqual(install.antigravity_config(self.root), (key, {}))
+
+        alias = "cogravity-local"
+        install.write(config, json.dumps({"mcpServers": {alias: server, "other": other}}))
+        original = config.read_bytes()
+        self.assertEqual(install.configure(self.root, self.home, "codex"), key)
+        self.assertIn(alias.encode(), self.setup_antigravity(self.root).stdout)
+        self.assertEqual(config.read_bytes(), original)
+
+    def test_full_install_deduplicates_matching_legacy_entries(self):
+        key = install.configure(self.root, self.home, "codex")
+        config = self.root / ".agents/mcp_config.json"
+        hooks = self.root / ".agents/hooks.json"
+        original = json.loads(install.load_text(config))
+        events = json.loads(install.load_text(hooks))
+        server = original["mcpServers"][key]
+        install.write(config, install.fmt({"mcpServers": {key: server, "cogravity": server}}))
+        install.write(hooks, install.fmt(events | {"cogravity": events[key]}))
+        self.assertEqual(install.configure(self.root, self.home, "codex"), key)
+        self.assertEqual(json.loads(install.load_text(config)), original)
+        self.assertEqual(json.loads(install.load_text(hooks)), events)
+        self.assertEqual(install.antigravity_config(self.root), (key, {}))
+
+    def test_conflicting_or_copied_entries_never_partially_migrate(self):
+        key = install.configure(self.root, self.home, "codex")
+        config = self.root / ".agents/mcp_config.json"
+        hooks = self.root / ".agents/hooks.json"
+        server = json.loads(install.load_text(config))["mcpServers"][key]
+        hook = json.loads(install.load_text(hooks))[key]
+        wrong = {"command": "other"}
+        for servers, events in [
+            ({"cogravity": wrong}, {"cogravity": hook}),
+            ({"cogravity": server, key: wrong}, {"cogravity": hook}),
+            ({"cogravity": server, key: server | {"disabled": True}}, {"cogravity": hook}),
+            ({"cogravity": server}, {"cogravity": wrong}),
+            ({mail.workspace_id(self.home): server}, {key: hook}),
+        ]:
+            install.write(config, install.fmt({"mcpServers": servers}))
+            install.write(hooks, install.fmt(events))
+            before = [p.read_bytes() for p in (config, hooks)]
+            with self.assertRaises(ValueError):
+                install.configure(self.root, self.home, "codex")
+            self.assertNotEqual(self.setup_antigravity(self.root, check=False).returncode, 0)
+            self.assertEqual([p.read_bytes() for p in (config, hooks)], before)
+
+    def start_server(self, config, expected_name="cogravity"):
         proc = subprocess.Popen([config["command"], *config["args"]], stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, cwd=self.home)
         self.addCleanup(proc.communicate)
@@ -441,7 +553,7 @@ class MailTest(unittest.TestCase):
                 return reply["result"]
 
         self.assertEqual(request("initialize", {"protocolVersion": "2025-11-25"})["serverInfo"]["name"],
-                         "cogravity")
+                         expected_name)
         request("notifications/initialized", notification=True)
         self.assertGreaterEqual(len(request("tools/list")["tools"]), 3)
 
@@ -452,17 +564,18 @@ class MailTest(unittest.TestCase):
         return call
 
     def test_real_stdio_and_hook(self):
-        install.configure(self.root, self.home, "codex")
+        key = install.configure(self.root, self.home, "codex")
         codex = self.start_server(tomllib.loads(install.load_text(
             self.root / ".codex/config.toml"))["mcp_servers"]["cogravity"])
         ag = self.start_server(json.loads(install.load_text(
-            self.root / ".agents/mcp_config.json"))["mcpServers"]["cogravity"])
+            self.root / ".agents/mcp_config.json"))["mcpServers"][key], key)
         self.assertEqual(codex("mail_bind", thread=self.codex)["thread"], self.codex)
         hook = json.loads(install.load_text(
-            self.root / ".agents/hooks.json"))["cogravity"]["PreInvocation"][0]["command"]
+            self.root / ".agents/hooks.json"))[key]["PreInvocation"][0]["command"]
         output = subprocess.run(hook, cwd=self.root, shell=True, check=True, capture_output=True,
                                 input=json.dumps(self.event, ensure_ascii=False).encode())
-        self.assertIn("injectSteps", json.loads(output.stdout))
+        message = json.loads(output.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn(key, message)
         self.assertEqual(ag("mail_status")["bindings"], {"codex": self.codex, "antigravity": self.ag})
         msg = codex("mail_send", body="已修复\n请复核📝")
         self.assertEqual(ag("mail_inbox")["messages"][0]["body"], "已修复\n请复核📝\n\n" + mail.FOOTER)
