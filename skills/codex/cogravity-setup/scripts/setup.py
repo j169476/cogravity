@@ -19,7 +19,7 @@ def main():
 
     sys.path.insert(0, str(source))
     import cogravity
-    from install import codex_config, load_text, setup_pair, write
+    from install import codex_config, install_mail_skill, load_text, setup_pair, write
 
     config = root / ".codex" / "config.toml"
     ignore = root / ".gitignore"
@@ -45,6 +45,7 @@ def main():
     write(ignore, rules)
     cogravity.connect(root).close()
     write(config, text)
+    install_mail_skill(Path.home(), "codex")
     print(f"Codex MCP ready in {config}")
 
 

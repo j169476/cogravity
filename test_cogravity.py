@@ -301,7 +301,8 @@ class MailTest(unittest.TestCase):
         mail.bind(self.db, "codex", self.codex)
         new = str(uuid4())
         mail.bind(self.db, "codex", new)
-        self.assertEqual(mail.status(self.db, "codex")["bindings"], {"codex": new})
+        self.assertEqual(mail.status(self.db, "codex", self.codex)["self"]["address"], "C01")
+        self.assertEqual(mail.status(self.db, "codex", new)["self"]["address"], "C02")
 
     def test_inbox(self):
         for i in range(4):
@@ -581,17 +582,19 @@ class MailTest(unittest.TestCase):
             status = call("mail_status")
             self.assertEqual((status["role"], status["workspace"], status["workspace_id"]),
                              ("antigravity", str(root), key))
-        self.assertEqual(first("mail_send", body="first")["id"], 1)
-        self.assertEqual(second("mail_send", body="second")["id"], 1)
         other_db = mail.connect(other)
         self.addCleanup(other_db.close)
+        for db in (self.db, other_db):
+            mail.bind(db, "antigravity", self.ag)
+        self.assertEqual(first("mail_send", thread=self.ag, body="first")["id"], 1)
+        self.assertEqual(second("mail_send", thread=self.ag, body="second")["id"], 1)
         for db, body in ((other_db, "second"), (self.db, "first")):
             self.assertEqual(mail.inbox(db, "codex")["messages"][0]["body"], body + "\n\n" + mail.FOOTER)
             mail.send(db, "codex", "reply " + body, reply_to=1)
-        first("mail_inbox")
-        self.assertEqual(first("mail_status")["unread"], 0)
-        self.assertEqual(second("mail_status")["unread"], 1)
-        self.assertEqual(second("mail_inbox")["messages"][0]["body"], "reply second\n\n" + mail.FOOTER)
+        first("mail_inbox", thread=self.ag)
+        self.assertEqual(first("mail_status", thread=self.ag)["unread"], 0)
+        self.assertEqual(second("mail_status", thread=self.ag)["unread"], 1)
+        self.assertEqual(second("mail_inbox", thread=self.ag)["messages"][0]["body"], "reply second\n\n" + mail.FOOTER)
 
     def test_legacy_migration_and_custom_alias(self):
         key = install.configure(self.root, self.home, "codex")
@@ -680,9 +683,12 @@ class MailTest(unittest.TestCase):
         request("notifications/initialized", notification=True)
         self.assertGreaterEqual(len(request("tools/list")["tools"]), 3)
 
-        def call(name, thread=None, **args):
-            result = request("tools/call", {"name": name, "arguments": args, "_meta": {"threadId": thread}})
-            self.assertFalse(result["isError"], result)
+        def call(tool_name, thread=None, expect_error=False, **args):
+            field = "threadId" if expected_name == "cogravity" else "conversationId"
+            result = request("tools/call", {"name": tool_name, "arguments": args, "_meta": {field: thread}})
+            self.assertEqual(result["isError"], expect_error, result)
+            if expect_error:
+                return result["content"][0]["text"]
             return json.loads(result["content"][0]["text"])
         return call
 
@@ -699,15 +705,80 @@ class MailTest(unittest.TestCase):
                                 input=json.dumps(self.event, ensure_ascii=False).encode())
         message = json.loads(output.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn(key, message)
-        self.assertEqual(ag("mail_status")["bindings"], {"codex": self.codex, "antigravity": self.ag})
-        msg = codex("mail_send", body="已修复\n请复核📝")
-        self.assertEqual(ag("mail_inbox")["messages"][0]["body"], "已修复\n请复核📝\n\n" + mail.FOOTER)
-        ag("mail_send", body="已复核", reply_to=msg["id"])
+        def receive(tool, **arguments):
+            event = self.event | {"hookEventName": "PreToolUse",
+                                  "toolCall": {"name": f"mcp_{key}_{tool}", "args": arguments}}
+            result = subprocess.run(hook, cwd=self.root, shell=True, check=True, capture_output=True,
+                                    input=json.dumps(event).encode())
+            return ag(tool, **(arguments | json.loads(result.stdout)["overwrite"]))
+
+        info = receive("mail_status", suggested_name="美术", description="美术资源")
+        self.assertEqual(info["self"]["name"], "美术")
+        self.assertEqual({c["address"] for c in info["contacts"]}, {"C01", "A01"})
+        self.assertNotIn(self.codex, str(info))
+        self.assertNotIn(self.ag, str(info))
+        msg = codex("mail_send", thread=self.codex, body="已修复\n请复核📝")
+        self.assertEqual(receive("mail_inbox")["messages"][0]["body"], "已修复\n请复核📝\n\n" + mail.FOOTER)
+        receive("mail_send", body="已复核", reply_to=msg["id"])
         args = {"event": "PostToolUse", "session": self.codex, "turn": "turn"}
         self.assertEqual(codex("mail_turn_hook", thread=self.codex, **args)["hookSpecificOutput"],
                          {"hookEventName": "PostToolUse", "additionalContext": mail.TURN_REMINDER})
-        self.assertEqual(codex("mail_inbox")["messages"][0]["reply_to"], msg["id"])
-        self.assertTrue(ag("mail_status")["sent"][0]["read_at"])
+        self.assertEqual(codex("mail_inbox", thread=self.codex)["messages"][0]["reply_to"], msg["id"])
+        self.assertTrue(receive("mail_status")["sent"][0]["read_at"])
+
+    def test_many_to_many_shared_stdio_servers(self):
+        key = install.configure(self.root, self.home, "codex")
+        cx = self.start_server(tomllib.loads(install.load_text(
+            self.root / ".codex/config.toml"))["mcp_servers"]["cogravity"])
+        ag = self.start_server(json.loads(install.load_text(
+            self.root / ".agents/mcp_config.json"))["mcpServers"][key], key)
+        lead, test, front, art = self.codex, str(uuid4()), self.ag, str(uuid4())
+        for thread, name in ((lead, "主程"), (test, "测试")):
+            cx("mail_bind", thread=thread, name=name)
+        for thread, name in ((front, "前端"), (art, "美术")):
+            mail.antigravity_hook(self.db, self.root, self.event | {
+                "conversationId": thread, "lastUserInput": "绑定邮箱，" + name})
+
+        def invoke(thread, tool, **args):
+            event = self.event | {"hookEventName": "PreToolUse", "conversationId": thread,
+                                  "toolCall": {"name": f"mcp_{key}_{tool}", "args": args}}
+            injected = mail.antigravity_hook(self.db, self.root, event)
+            return ag(tool, **(args | injected["overwrite"]))
+
+        directory = cx("mail_status", thread=lead)["contacts"]
+        self.assertEqual({c["address"]: c["name"] for c in directory},
+                         {"C01": "主程", "C02": "测试", "A01": "前端", "A02": "美术"})
+        for missing in (None, str(uuid4())):
+            self.assertIsNone(cx("mail_status", thread=missing)["self"])
+            cx("mail_inbox", thread=missing, expect_error=True)
+            cx("mail_send", thread=missing, body="bad", expect_error=True)
+        ag("mail_inbox", expect_error=True)
+        cx("mail_send", thread=lead, body="ambiguous", expect_error=True)
+        cx("mail_send", thread=lead, body="invalid", to=["A02", "missing"], expect_error=True)
+        self.assertEqual(invoke(art, "mail_status")["unread"], 0)
+        batch = cx("mail_send", thread=lead, body="release", to=["C02", "前端", "a02", "美术"])
+        self.assertEqual([d["to"] for d in batch["deliveries"]], ["C02", "A01", "A02"])
+        with patch("notify.deliver", return_value=("submitted", None)) as deliver:
+            notify.tick(self.path, "codex")
+            notify.tick(self.path, "codex")
+            self.assertCountEqual([call.args[:2] for call in deliver.call_args_list],
+                                  [("codex", test), ("antigravity", front), ("antigravity", art)])
+        self.assertEqual(cx("mail_inbox", thread=test)["messages"][0]["sender_name"], "主程")
+        self.assertEqual(invoke(art, "mail_status")["unread"], 1)
+        first = invoke(front, "mail_inbox")["messages"][0]
+        self.assertEqual((first["sender"], first["recipient"]), ("C01", "A01"))
+        request = invoke(front, "mail_send", to="A02", body="icons")
+        cx("mail_send", thread=test, body="wrong", reply_to=request["id"], expect_error=True)
+        self.assertEqual(len(cx("mail_inbox", thread=test, history=True)["messages"]), 1)
+        art_mail = invoke(art, "mail_inbox")["messages"]
+        self.assertEqual([m["sender_name"] for m in art_mail], ["主程", "前端"])
+        self.assertEqual(invoke(art, "mail_send", body="done", reply_to=request["id"])["to"], "A01")
+        self.assertEqual(invoke(front, "mail_inbox")["messages"][0]["sender"], "A02")
+        invoke(front, "mail_send", body="integrated", reply_to=first["id"])
+        final = cx("mail_inbox", thread=lead)["messages"]
+        self.assertEqual([(m["sender"], m["reply_to"]) for m in final], [("A01", first["id"])])
+        self.assertEqual(invoke(art, "mail_inbox")["messages"], [])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM mail").fetchone()[0], 6)
 
 
 if __name__ == "__main__":

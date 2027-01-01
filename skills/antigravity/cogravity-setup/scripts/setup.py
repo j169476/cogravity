@@ -19,7 +19,7 @@ def main():
 
     sys.path.insert(0, str(source))
     import cogravity
-    from install import antigravity_config, load_text, setup_pair, write
+    from install import antigravity_config, install_mail_skill, load_text, setup_pair, write
 
     ignore = root / ".gitignore"
     if ignore.resolve() != ignore:
@@ -42,6 +42,7 @@ def main():
     cogravity.connect(root).close()
     for path, text in changes.items():
         write(path, text)
+    install_mail_skill(Path.home(), "antigravity")
     print(f"Antigravity MCP {name} ready in {root / '.agents' / 'mcp_config.json'}")
 
 

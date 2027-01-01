@@ -17,4 +17,4 @@ Only append `--remember` with explicit consent to save automatic setup for this 
 
 Use the server name printed by setup. Check that its `mail_status` reports role `antigravity` and `workspace` matches the active project before reading or sending. If the server is missing or belongs to another project, reload the project MCP configuration. For a local check, run `python -I "<checkout>/cogravity.py" status antigravity "<project>"`.
 
-Only a separate `绑定邮箱` message in a single-project chat triggers the hook. Then check `mail_status` and `mail_inbox`. Keep handoffs in brief English.
+For a single-project chat, the user can send `绑定邮箱` or `绑定邮箱，别名` as a separate message. Verify the registered address in `mail_status.self` and check `mail_inbox`. Each chat keeps its own address.

@@ -17,4 +17,4 @@ Only append `--remember` with explicit consent to save automatic setup for this 
 
 From the project root, check `codex mcp get cogravity` and `mail_status`. If MCP needs a reload, verify with `python -I "<checkout>/cogravity.py" status codex "<project>"`.
 
-Only on a separate `绑定邮箱` request, call `mail_bind`. If unavailable, run `python -I "<checkout>/cogravity.py" bind-codex codex "<project>"` in that chat's terminal. Check `mail_inbox`. Keep handoffs in brief English.
+Only when the user requests `绑定邮箱`, call `mail_bind` with the requested alias or a suggested name and specialty. If unavailable, run `python -I "<checkout>/cogravity.py" bind-codex codex "<project>"` in that chat's terminal. Verify `mail_status.self` and check `mail_inbox`. Each chat keeps its own address.

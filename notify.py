@@ -1,4 +1,5 @@
 """Antigravity Sidecar. Only conversation IDs and fixed reminders cross this boundary."""
+from contextlib import closing, contextmanager
 from functools import lru_cache
 import json
 import os
@@ -108,6 +109,8 @@ def deliver(role, thread, codex, recheck=None):
         agentapi = shutil.which("agentapi")
         if not agentapi:
             raise FileNotFoundError("agentapi")
+        if recheck and (skip := recheck()):
+            return skip, None
         proc = _run([agentapi, "send-message", target, REMINDER], antigravity=True)
         if proc.returncode:
             raise RuntimeError(f"{role} exit {proc.returncode}")
@@ -138,10 +141,8 @@ def deliver(role, thread, codex, recheck=None):
     return "queued", receipt[1] if receipt else None
 
 
-def _withdraw(cli, thread, submission):
-    """Delete only our exact, unedited, still queued reminder. Never start a turn."""
-    if str(uuid.UUID(thread)) != thread or str(uuid.UUID(submission)) != submission:
-        return False
+@contextmanager
+def _app_server(cli):
     with subprocess.Popen([cli, "app-server", "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, env=_codex_env(),
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
@@ -167,22 +168,7 @@ def _withdraw(cli, thread, submission):
             request(1, "initialize", clientInfo={"name": "cogravity", "version": "1"},
                     capabilities={"experimentalApi": True})
             request(None, "initialized")
-            cursor = None
-            for page in range(5):
-                result = request(2 + page, "thread/queue/list", threadId=thread, limit=100, cursor=cursor)
-                for item in result["data"]:
-                    if item["id"] != submission:
-                        continue
-                    inputs = item["input"]
-                    if (len(inputs) != 1 or inputs[0].get("type") != "text"
-                            or inputs[0].get("text") != REMINDER or inputs[0].get("text_elements")):
-                        return False
-                    return request(7, "thread/queue/delete", threadId=thread,
-                                   queuedSubmissionId=submission)["deleted"] is True
-                cursor = result.get("nextCursor")
-                if not cursor:
-                    break
-            return False
+            yield request
         finally:
             proc.stdin.close()
             try:
@@ -192,12 +178,63 @@ def _withdraw(cli, thread, submission):
             timer.cancel()
 
 
+def _withdraw(cli, thread, submission):
+    """Delete only our exact, unedited, still queued reminder. Never start a turn."""
+    if str(uuid.UUID(thread)) != thread or str(uuid.UUID(submission)) != submission:
+        return False
+    with _app_server(cli) as request:
+        cursor = None
+        for page in range(5):
+            result = request(2 + page, "thread/queue/list", threadId=thread, limit=100, cursor=cursor)
+            for item in result["data"]:
+                if item["id"] != submission:
+                    continue
+                inputs = item["input"]
+                if (len(inputs) != 1 or inputs[0].get("type") != "text"
+                        or inputs[0].get("text") != REMINDER or inputs[0].get("text_elements")):
+                    return False
+                return request(7, "thread/queue/delete", threadId=thread,
+                               queuedSubmissionId=submission)["deleted"] is True
+            cursor = result.get("nextCursor")
+            if not cursor:
+                break
+    return False
+
+
+def sync_titles(path, codex):
+    """Read only bound Codex thread metadata. Do not resume chats or fetch turns."""
+    if not path.is_file() or path.resolve() != path:
+        return
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        if not _routed(db):
+            return
+        rows = db.execute("""SELECT thread,title FROM bindings WHERE role='codex'
+                             AND active=1 AND alias IS NULL""").fetchall()
+        if not rows:
+            return
+        with _app_server(resolve_codex(codex)) as request:
+            for key, (thread, old) in enumerate(rows, 2):
+                try:
+                    meta = request(key, "thread/read", threadId=thread, includeTurns=False)["thread"]
+                    if meta["id"] != thread or Path(meta["cwd"]).resolve() != path.parent.parent:
+                        continue
+                    title = " ".join((meta.get("name") or "").split())[:120]
+                except (RuntimeError, KeyError, TypeError, AttributeError, ValueError):
+                    continue
+                if title and title != old:
+                    with db:
+                        db.execute("""UPDATE bindings SET title=? WHERE thread=? AND role='codex'
+                                      AND active=1 AND alias IS NULL""", (title, thread))
+
+
 def withdraw_read(db, codex):
     # One queue entry can cover many letters. Reading just the first page isn't enough.
     row = db.execute("""SELECT q.thread, q.submission FROM codex_queue q JOIN mail m ON m.id=q.mail_id
                         GROUP BY q.thread, q.submission
                         HAVING max(q.retry_at)<=? AND count(*)=count(m.read_at)
-                        AND min(m.recipient='codex' AND m.notice='queued') LIMIT 1""",
+                        AND min((m.recipient='codex' OR m.recipient GLOB 'C[0-9]*')
+                                AND m.notice='queued') LIMIT 1""",
                      (int(time.time()),)).fetchone()
     if not row:
         return
@@ -224,22 +261,42 @@ def _active(db, thread):
                            (thread, int(time.time()))).fetchone())
 
 
+def _routed(db):
+    return bool(db.execute("SELECT 1 FROM pragma_table_info('bindings') WHERE name='address'").fetchone())
+
+
 def dispatch(db, role, codex):
+    if _routed(db):
+        targets = db.execute("""SELECT address,thread FROM bindings WHERE role=? AND active=1
+                               AND EXISTS (SELECT 1 FROM mail WHERE recipient=address AND read_at IS NULL
+                                           AND notice IN ('pending','in_turn'))""", (role,)).fetchall()
+    else:
+        targets = db.execute("SELECT role,thread FROM bindings WHERE role=?", (role,)).fetchall()
+    for address, thread in targets:
+        _dispatch_one(db, role, address, thread, codex)
+
+
+def _dispatch_one(db, role, address, thread, codex):
+    def registered():
+        if address == role:
+            return db.execute("SELECT 1 FROM bindings WHERE role=? AND thread=?", (role, thread)).fetchone()
+        return db.execute("SELECT 1 FROM bindings WHERE address=? AND thread=? AND active=1",
+                          (address, thread)).fetchone()
+
     now = int(time.time())
     with db:
         db.execute("BEGIN IMMEDIATE")
-        target = db.execute("SELECT thread FROM bindings WHERE role=?", (role,)).fetchone()
-        if not target:
+        if not registered():
             return
         if role == "codex":
-            if _active(db, target[0]):
+            if _active(db, thread):
                 return
             # The turn ended, was interrupted or its hooks stopped running.
-            db.execute("""UPDATE mail SET notice='pending', retry_at=0 WHERE recipient='codex'
-                          AND notice='in_turn' AND read_at IS NULL""")
+            db.execute("""UPDATE mail SET notice='pending', retry_at=0 WHERE recipient=?
+                          AND notice='in_turn' AND read_at IS NULL""", (address,))
         pending = db.execute("""SELECT id, attempts FROM mail WHERE recipient=?
                                 AND read_at IS NULL AND notice='pending' AND retry_at<=?
-                                ORDER BY id LIMIT 100""", (role, now)).fetchall()
+                                ORDER BY id LIMIT 100""", (address, now)).fetchall()
         if not pending:
             return
         db.executemany("UPDATE mail SET notice='sending', attempts=attempts+1, retry_at=? WHERE id=?",
@@ -250,13 +307,12 @@ def dispatch(db, role, codex):
         if not any(db.execute("SELECT 1 FROM mail WHERE id=? AND read_at IS NULL AND notice='sending'",
                               (key,)).fetchone() for key, _ in pending):
             return "skipped"
-        if (_active(db, target[0]) or not db.execute(
-                "SELECT 1 FROM bindings WHERE role='codex' AND thread=?", (target[0],)).fetchone()):
+        if not registered() or (role == "codex" and _active(db, thread)):
             return "pending"
 
     error = receipt = None
     try:
-        state, receipt = deliver(role, target[0], codex, recheck)
+        state, receipt = deliver(role, thread, codex, recheck)
     except subprocess.TimeoutExpired:
         state, error = "uncertain", "timeout"
     except (ValueError, OSError, RuntimeError) as exc:
@@ -264,7 +320,7 @@ def dispatch(db, role, codex):
     with db:
         if receipt:
             db.executemany("INSERT INTO codex_queue(mail_id,thread,submission) VALUES (?,?,?)",
-                           [(key, target[0], receipt) for key, _ in pending])
+                           [(key, thread, receipt) for key, _ in pending])
         for key, attempts in pending:
             if state in ("pending", "skipped"):
                 db.execute("""UPDATE mail SET notice=CASE WHEN read_at IS NULL THEN 'pending' ELSE 'skipped' END,
@@ -304,9 +360,16 @@ def tick(path, codex):
 
 if __name__ == "__main__":
     mailbox = Path(sys.argv[1]) / ".cogravity" / "mail.db"
+    next_sync = 0
     while True:
         try:
             tick(mailbox, sys.argv[2])
+            if time.monotonic() >= next_sync:
+                next_sync = time.monotonic() + 180
+                try:
+                    sync_titles(mailbox, sys.argv[2])
+                except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError, sqlite3.Error):
+                    pass  # Metadata is optional. Retain the last known title.
         except (OSError, sqlite3.Error) as exc:
             print(type(exc).__name__, file=sys.stderr, flush=True)
         time.sleep(2)

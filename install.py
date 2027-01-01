@@ -162,7 +162,15 @@ def antigravity_config(root, automatic=False):
         raise ValueError(f"无效的 Antigravity 配置 {config}")
     key = cogravity.workspace_id(root)
     name = _project_entry(ag.setdefault("mcpServers", {}), key, server, config)
-    _project_entry(events, key, hook, hooks)
+    hook_name = _project_entry(events, key, hook, hooks)
+    # Use the same launcher so a v1 binding hook can be upgraded without replacing it.
+    group = {"matcher": "^(call_mcp_tool|mcp_.*_mail_(status|inbox|send))$",
+             "hooks": hook["PreInvocation"]}
+    groups = events[hook_name].setdefault("PreToolUse", [])
+    if not isinstance(groups, list):
+        raise ValueError(f"无效的 PreToolUse 配置 {hooks}")
+    if group not in groups:
+        groups.append(group)
     if automatic:
         entry = ag["mcpServers"][name]
         for tool in enabled_tools(entry):
@@ -208,7 +216,7 @@ def install_worker(sidecar, root, codex):
     write(worker, load_text(SOURCE / "notify.py"))
     updated = {
         "display_name": f"CoGravity · {root.name}",
-        "description": "Notify the two bound chats of new workspace mail.",
+        "description": "Notify registered chats of new workspace mail.",
         "command": PYTHON,
         "args": ["-I", str(worker), str(root), codex],
         "env": {"COGRAVITY_WORKER_REVISION": hashlib.sha256(worker.read_bytes()).hexdigest()[:12]},
@@ -216,6 +224,15 @@ def install_worker(sidecar, root, codex):
     }
     if current != updated:
         write(manifest, fmt(updated))
+
+
+def install_mail_skill(home, role):
+    base = home / (".codex" if role == "codex" else ".gemini/config")
+    target = base / "skills/cogravity-mail/SKILL.md"
+    source = SOURCE / "skills" / role / "cogravity-mail/SKILL.md"
+    if target.resolve() != target or target.exists() or not source.is_file():
+        return  # Keep locally customized instructions.
+    write(target, load_text(source))
 
 
 def forget(root, home):
@@ -348,6 +365,8 @@ def configure(root, home, codex, disable=False, *, remember=False):
             write(path, content)
 
         install_worker(sidecar, root, codex)
+        for role in cogravity.PEER:
+            install_mail_skill(home, role)
 
     write(turn_file, turn_config)
     if json.loads(original or "{}") != user:
