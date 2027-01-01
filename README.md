@@ -8,7 +8,15 @@ A local, many-to-many MCP mailbox for Codex Desktop and Antigravity App. Each re
 
 需要 Python 3.11 或更高版本、支持 `codex queue` 的 Codex CLI 和支持 Sidecar 的 Antigravity App。仅依赖 Python 标准库，已在 Windows 上测试。安装器先从 PATH 查找 Codex。在 Windows 上，如果 PATH 中没有可用版本，还会查询当前用户安装的 Codex 桌面应用。
 
-在 PowerShell 中运行以下命令，将示例路径换成两个桌面端要共用的项目目录。
+任选一种方式安装。将 `D:\projects\my-app` 换成两个桌面端要共用的项目目录。
+
+**下载稳定版**　从 [GitHub Releases](https://github.com/j169476/cogravity/releases/latest) 下载 `CoGravity-*.zip`，解压到长期保留的目录。在包含 `install.py` 的目录打开 PowerShell，运行以下命令。
+
+```powershell
+python install.py "D:\projects\my-app"
+```
+
+**使用 Git**　在 PowerShell 中依次运行以下命令。
 
 ```powershell
 git clone https://github.com/j169476/cogravity.git
@@ -16,7 +24,7 @@ cd cogravity
 python install.py "D:\projects\my-app"
 ```
 
-安装会更新目标项目的 MCP 配置和 Antigravity 用户级 Sidecar 设置。保留克隆目录，两个客户端会从这里启动 MCP。要先在 CoGravity 自身目录里试用，运行 `python install.py` 即可。
+安装会更新目标项目的 MCP 配置和 Antigravity 用户级 Sidecar 设置。两个客户端会从解压或克隆的目录启动 MCP。要先在 CoGravity 自身目录里试用，运行 `python install.py` 即可。
 
 ### 一次授权，后续项目从任一端安装
 
@@ -62,6 +70,12 @@ python -I -B skills/antigravity/cogravity-setup/scripts/setup.py . "D:\projects\
 4. 在用户授权的协作范围内，发件对话可按名称、职责和平台选人。收件人查信后自行决定处理工作、回复原作者、给其他人写新邮件，或结束交流。
 
 ### 四个对话的最小验收
+
+分别绑定主程、测试、前端和美术后，可以在主程对话里发出下面这条请求，观察四个对话如何自行交接。
+
+> 请和前端讨论一个邮箱管理界面。先同时通知前端和测试，让前端自行联系美术确定视觉风格。收到前端的方案后，请汇总给测试评估，最后向我报告。只讨论方案，不修改文件。
+
+也可以用下表逐步检查每条收发路径。
 
 | 对话 | 操作 | 预期结果 |
 | --- | --- | --- |
@@ -121,6 +135,14 @@ Antigravity App 管理的 Sidecar 在应用沙盒外运行。它每两秒检查�
 - 若 `mail_status.self` 为空，请确认对话已登记并重新加载 [Codex 项目 MCP](https://developers.openai.com/codex/mcp/) 或 [Antigravity 工作区 MCP](https://antigravity.google/docs/mcp/) 和钩子。旧版 Codex 若不提供 threadId，需要更新客户端才能按对话收发。
 
 每次安装只影响选择的工作区和它的用户级 Sidecar。邮箱文件是本地明文数据库，请按自己的项目数据管理。邮件应视为协作资料，涉及执行命令、修改文件或对外发送的信息仍需遵循用户授权。
+
+## 贡献者
+
+| 贡献者 | 在 CoGravity 中的工作 |
+| --- | --- |
+| [Ning_Yi](https://github.com/j169476) | 项目作者与维护者，设计多对多协作流程，组织实测并发布版本。 |
+| [Codex](https://openai.com/codex/) | AI 协作开发，参与邮箱路由、提醒机制、安装升级和回归测试。在四对话联测中担任主程与测试。 |
+| [Antigravity](https://antigravity.google/) | AI 协作验证，在四对话联测中担任前端与美术，完成同端委派、方案整合与跨端回信。 |
 
 ## 许可证
 
